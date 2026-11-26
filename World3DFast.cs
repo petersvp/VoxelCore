@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 namespace PiDev.VoxelCore
 {
+
     /// <summary>A lazily created grid of 3D chunks addressed by world coordinates.</summary>
     /// <remarks>The chunk map supports concurrent access, but callers must coordinate simultaneous access to each chunk's cells and mutable world settings.</remarks>
     /// <example><![CDATA[
@@ -18,10 +20,25 @@ namespace PiDev.VoxelCore
     /// ]]></example>
     public class World3DFast<K, T> : IVoxelDataAccess3D<T> where T : unmanaged where K : unmanaged
     {
-        /// <summary>Value returned outside bounds and passed to chunk optimization.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long PackChunkKey(int x, int y, int z)
+        {
+            var key = new ChunkKey8 { x = unchecked((short)x), y = unchecked((short)y), z = unchecked((short)z) };
+            return key.value;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static (int x, int y, int z) UnpackChunkKey(long value)
+        {
+            var key = new ChunkKey8 { value = value };
+            return (key.x, key.y, key.z);
+        }
+
+        /// <summary>Value returned for missing chunks or outside bounds, and passed to chunk optimization.</summary>
         public T defaultValue;
 
-        private readonly ConcurrentDictionary<(int, int, int), IChunk3DFast<T>> chunks = new();
+        public readonly ConcurrentDictionary<long, IChunk3DFast<T>> chunks = new();
+        public ConcurrentDictionary<long, IChunk3DFast<T>> Chunks => chunks;
 
         /// <summary>Creates a chunk for the supplied inclusive world-space range.</summary>
         /// <remarks>Concurrent first access can call the factory more than once for the same coordinate; only one result is stored.</remarks>
@@ -34,7 +51,24 @@ namespace PiDev.VoxelCore
         /// <summary>Enumerates chunks already created by this world and their chunk-coordinate keys. Concurrent changes may appear during enumeration.</summary>
         public IEnumerable<KeyValuePair<(int x, int y, int z), IChunk3DFast<T>>> EnumerateChunks()
         {
-            foreach (var kv in chunks) yield return kv;
+            foreach (var kv in chunks)
+                yield return new KeyValuePair<(int x, int y, int z), IChunk3DFast<T>>(UnpackChunkKey(kv.Key), kv.Value);
+        }
+
+        /// <summary>Enumerates loaded chunks whose nominal bounds intersect the inclusive world-space range.</summary>
+        public IEnumerable<(int x, int y, int z, IChunk3DFast<T> chunk)> GetChunksForRange(Range3D range)
+        {
+            if (range.minX > range.maxX || range.minY > range.maxY || range.minZ > range.maxZ) yield break;
+            var min = GetChunkCoords(range.minX, range.minY, range.minZ);
+            var max = GetChunkCoords(range.maxX, range.maxY, range.maxZ);
+            foreach (var entry in chunks)
+            {
+                var key = UnpackChunkKey(entry.Key);
+                if (key.x < min.chunkX || key.x > max.chunkX ||
+                    key.y < min.chunkY || key.y > max.chunkY ||
+                    key.z < min.chunkZ || key.z > max.chunkZ) continue;
+                yield return (key.x, key.y, key.z, entry.Value);
+            }
         }
 
         /// <summary>Yields independent world-coordinate sequences from loaded chunks intersecting the inclusive range.</summary>
@@ -46,11 +80,11 @@ namespace PiDev.VoxelCore
             var max = GetChunkCoords(range.maxX, range.maxY, range.maxZ);
             foreach (var entry in chunks)
             {
-                var key = entry.Key;
-                if (key.Item1 < min.chunkX || key.Item1 > max.chunkX ||
-                    key.Item2 < min.chunkY || key.Item2 > max.chunkY ||
-                    key.Item3 < min.chunkZ || key.Item3 > max.chunkZ) continue;
-                int x = key.Item1 * chunkSize, y = key.Item2 * chunkSize, z = key.Item3 * chunkSize;
+                var key = UnpackChunkKey(entry.Key);
+                if (key.x < min.chunkX || key.x > max.chunkX ||
+                    key.y < min.chunkY || key.y > max.chunkY ||
+                    key.z < min.chunkZ || key.z > max.chunkZ) continue;
+                int x = key.x * chunkSize, y = key.y * chunkSize, z = key.z * chunkSize;
                 yield return exact ? EnumerateChunkWorldExact(entry.Value, x, y, z, range)
                     : EnumerateChunkWorld(entry.Value, x, y, z);
             }
@@ -76,7 +110,7 @@ namespace PiDev.VoxelCore
         /// <summary>Optional inclusive bounds for tile reads and writes; null disables bounds checking.</summary>
         public Range3D? worldBounds;
 
-        /// <summary>Creates a world that produces chunks on first access.</summary>
+        /// <summary>Creates a world that produces chunks when needed for writes or explicitly ensured.</summary>
         /// <param name="factory">Receives the new chunk's inclusive world-space range.</param>
         /// <param name="chunkSize">Side length used for coordinate mapping.</param>
         public World3DFast(ChunkFactoryDelegate factory, int chunkSize = 16)
@@ -85,19 +119,23 @@ namespace PiDev.VoxelCore
             this.chunkSize = chunkSize;
         }
 
-        private IChunk3DFast<T> GetChunk(int chunkX, int chunkY, int chunkZ)
-        {
-            return chunks.GetOrAdd((chunkX, chunkY, chunkZ), key => chunkFactory(new Range3D(
-                key.Item1 * chunkSize, (key.Item1 + 1) * chunkSize - 1,
-                key.Item2 * chunkSize, (key.Item2 + 1) * chunkSize - 1,
-                key.Item3 * chunkSize, (key.Item3 + 1) * chunkSize - 1)));
-        }
+        /// <summary>Returns an existing chunk by chunk coordinates, or null.</summary>
+        public IChunk3DFast<T>? GetChunk(int chunkX, int chunkY, int chunkZ) =>
+            chunks.TryGetValue(PackChunkKey(chunkX, chunkY, chunkZ), out var chunk) ? chunk : null;
 
-        /// <summary>Gets or creates the chunk containing a world-space point.</summary>
-        public IChunk3DFast<T> GetChunkAt(int worldX, int worldY, int worldZ)
+        /// <summary>Gets or creates a chunk by chunk coordinates.</summary>
+        public IChunk3DFast<T> EnsureChunk(int chunkX, int chunkY, int chunkZ)
         {
-            (int chunkX, int chunkY, int chunkZ, _, _, _) = GetChunkCoords(worldX, worldY, worldZ);
-            return GetChunk(chunkX, chunkY, chunkZ);
+            long key = PackChunkKey(chunkX, chunkY, chunkZ);
+            if (chunks.TryGetValue(key, out var chunk)) return chunk;
+            return chunks.GetOrAdd(key, packed =>
+            {
+                var coordinate = UnpackChunkKey(packed);
+                return chunkFactory(new Range3D(
+                    coordinate.x * chunkSize, (coordinate.x + 1) * chunkSize - 1,
+                    coordinate.y * chunkSize, (coordinate.y + 1) * chunkSize - 1,
+                    coordinate.z * chunkSize, (coordinate.z + 1) * chunkSize - 1));
+            });
         }
 
         private (int chunkX, int chunkY, int chunkZ, int localX, int localY, int localZ) GetChunkCoords(int worldX, int worldY, int worldZ)
@@ -116,19 +154,20 @@ namespace PiDev.VoxelCore
             return (chunkX, chunkY, chunkZ, localX, localY, localZ);
         }
 
-        /// <summary>Reads or writes a world-space cell, creating its chunk when needed.</summary>
+        /// <summary>Reads or writes a world-space cell. A write creates its chunk if needed.</summary>
         public T this[int worldX, int worldY, int worldZ]
         {
             get => GetTile(worldX, worldY, worldZ);
             set => SetTile(worldX, worldY, worldZ, value);
         }
 
-        /// <summary>Reads a cell, creating its chunk unless the point is outside enabled bounds.</summary>
+        /// <summary>Reads a cell, returning the world default for missing chunks or out-of-bounds points.</summary>
         public T GetTile(int worldX, int worldY, int worldZ)
         {
             if (worldBounds is Range3D bounds && !bounds.Contains((worldX, worldY, worldZ))) return defaultValue;
             (int chunkX, int chunkY, int chunkZ, int localX, int localY, int localZ) = GetChunkCoords(worldX, worldY, worldZ);
-            return GetChunk(chunkX, chunkY, chunkZ)[localX, localY, localZ];
+            var chunk = GetChunk(chunkX, chunkY, chunkZ);
+            return chunk == null ? defaultValue : chunk[localX, localY, localZ];
         }
 
         /// <summary>Writes a cell, creating its chunk unless the point is outside enabled bounds.</summary>
@@ -136,7 +175,7 @@ namespace PiDev.VoxelCore
         {
             if (worldBounds is Range3D bounds && !bounds.Contains((worldX, worldY, worldZ))) return;
             (int chunkX, int chunkY, int chunkZ, int localX, int localY, int localZ) = GetChunkCoords(worldX, worldY, worldZ);
-            GetChunk(chunkX, chunkY, chunkZ)[localX, localY, localZ] = value;
+            EnsureChunk(chunkX, chunkY, chunkZ)[localX, localY, localZ] = value;
         }
 
         /// <summary>Reads only an existing in-bounds chunk; returns false and the supplied fallback otherwise.</summary>
@@ -144,7 +183,8 @@ namespace PiDev.VoxelCore
         {
             if (worldBounds is Range3D bounds && !bounds.Contains((worldX, worldY, worldZ))) { value = defaultValue; return false; }
             (int chunkX, int chunkY, int chunkZ, int localX, int localY, int localZ) = GetChunkCoords(worldX, worldY, worldZ);
-            if (!chunks.TryGetValue((chunkX, chunkY, chunkZ), out var chunk))
+            var chunk = GetChunk(chunkX, chunkY, chunkZ);
+            if (chunk == null)
             {
                 value = defaultValue;
                 return false;
@@ -158,7 +198,7 @@ namespace PiDev.VoxelCore
         {
             if (worldBounds is Range3D bounds && !bounds.Contains((worldX, worldY, worldZ))) return false;
             (int chunkX, int chunkY, int chunkZ, int localX, int localY, int localZ) = GetChunkCoords(worldX, worldY, worldZ);
-            if (!chunks.TryGetValue((chunkX, chunkY, chunkZ), out var chunk)) return false;
+            if (!chunks.TryGetValue(PackChunkKey(chunkX, chunkY, chunkZ), out var chunk)) return false;
             chunk[localX, localY, localZ] = value;
             return true;
         }
@@ -169,23 +209,23 @@ namespace PiDev.VoxelCore
         {
             if (chunk == null)
             {
-                chunks.TryRemove((chunkX, chunkY, chunkZ), out _);
+                chunks.TryRemove(PackChunkKey(chunkX, chunkY, chunkZ), out _);
                 return;
             }
             if (chunk.Size != chunkSize) throw new ArgumentException("Chunk size must match the world chunk size.", nameof(chunk));
-            chunks[(chunkX, chunkY, chunkZ)] = chunk;
+            chunks[PackChunkKey(chunkX, chunkY, chunkZ)] = chunk;
         }
 
         /// <summary>Removes an existing chunk by chunk coordinates without creating one.</summary>
         public void RemoveChunk(int chunkX, int chunkY, int chunkZ)
         {
-            chunks.TryRemove((chunkX, chunkY, chunkZ), out _);
+            chunks.TryRemove(PackChunkKey(chunkX, chunkY, chunkZ), out _);
         }
 
         /// <summary>Optimizes an existing chunk against the world default and removes it when optimization returns null.</summary>
         public void OptimizeChunk(int chunkX, int chunkY, int chunkZ)
         {
-            var key = (chunkX, chunkY, chunkZ);
+            long key = PackChunkKey(chunkX, chunkY, chunkZ);
             if (!chunks.TryGetValue(key, out var chunk)) return;
             IChunk3DFast<T>? optimized;
             if (chunk is DenseChunk3DFast<K, T> denseChunk)
@@ -195,7 +235,7 @@ namespace PiDev.VoxelCore
             else return;
 
             if (optimized == null)
-                ((ICollection<KeyValuePair<(int, int, int), IChunk3DFast<T>>>)chunks).Remove(new(key, chunk));
+                ((ICollection<KeyValuePair<long, IChunk3DFast<T>>>)chunks).Remove(new(key, chunk));
             else if (!ReferenceEquals(optimized, chunk))
                 chunks.TryUpdate(key, optimized, chunk);
         }
@@ -203,14 +243,22 @@ namespace PiDev.VoxelCore
         /// <summary>Applies OptimizeChunk to a snapshot of all loaded chunk keys.</summary>
         public void OptimizeAllChunks()
         {
-            var keys = new List<(int, int, int)>(chunks.Keys);
-            foreach (var key in keys) OptimizeChunk(key.Item1, key.Item2, key.Item3);
+            var keys = new List<long>(chunks.Keys);
+            foreach (var packed in keys)
+            {
+                var key = UnpackChunkKey(packed);
+                OptimizeChunk(key.x, key.y, key.z);
+            }
         }
 
         /// <summary>Optimizes a snapshot of loaded chunk keys in parallel. Callers must coordinate access to each chunk and changes to world settings while it is being optimized.</summary>
         public void OptimizeAllChunksParallel()
         {
-            Parallel.ForEach(chunks.Keys, key => OptimizeChunk(key.Item1, key.Item2, key.Item3));
+            Parallel.ForEach(chunks.Keys, packed =>
+            {
+                var key = UnpackChunkKey(packed);
+                OptimizeChunk(key.x, key.y, key.z);
+            });
         }
 
         /// <summary>Creates a serializer with optional value replacements.</summary>
@@ -225,4 +273,5 @@ namespace PiDev.VoxelCore
             return new ChunkBlitSerializer3D<K, T>();
         }
     }
+
 }

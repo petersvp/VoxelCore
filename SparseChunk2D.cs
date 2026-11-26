@@ -19,7 +19,9 @@ namespace PiDev.VoxelCore
             public Cell(T value) { this.value = value; }
         }
 
-        private readonly ConcurrentDictionary<(K, K), Cell> tiles = new();
+        private readonly ConcurrentDictionary<short, Cell>? byteTiles = null;
+        private readonly ConcurrentDictionary<int, Cell>? shortTiles = null;
+        private readonly ConcurrentDictionary<(K, K), Cell>? wideTiles = null;
         /// <summary>Comparer used for default values and frequency counting.</summary>
         public IEqualityComparer<T> Comparer { get; }
         /// <summary>Optional whole-chunk serializer.</summary>
@@ -31,6 +33,15 @@ namespace PiDev.VoxelCore
 
         /// <summary>Side length of this square chunk.</summary>
         public int Size { get; set; }
+        public bool IsEmpty() =>
+            (byteTiles == null || byteTiles.IsEmpty) &&
+            (shortTiles == null || shortTiles.IsEmpty) &&
+            (wideTiles == null || wideTiles.IsEmpty);
+
+        private int StoredCount =>
+            byteTiles != null ? byteTiles.Count :
+            shortTiles != null ? shortTiles.Count :
+            wideTiles?.Count ?? 0;
 
         /// <summary>Creates an initially empty sparse chunk.</summary>
         public SparseChunk2D(int size = 16, T defaultValue = default,
@@ -40,6 +51,11 @@ namespace PiDev.VoxelCore
             DefaultValue = defaultValue;
             Comparer = comparer ?? EqualityComparer<T>.Default;
             Serializer = serializer;
+            int keySize;
+            unsafe { keySize = sizeof(K); }
+            if (keySize == 1) byteTiles = new ConcurrentDictionary<short, Cell>();
+            else if (keySize == 2) shortTiles = new ConcurrentDictionary<int, Cell>();
+            else wideTiles = new ConcurrentDictionary<(K, K), Cell>();
         }
 
         /// <summary>Reads a local cell, or stores/removes it when assigned a non-default/default value.</summary>
@@ -50,17 +66,103 @@ namespace PiDev.VoxelCore
             {
                 K X = (K)Convert.ChangeType(x, typeof(K));
                 K Y = (K)Convert.ChangeType(y, typeof(K));
-                return tiles.TryGetValue((X,Y), out Cell cell) ? cell.value : DefaultValue;
+                return TryGetStored(X, Y, out Cell cell) ? cell.value : DefaultValue;
             }
             set
             {
                 K X = (K)Convert.ChangeType(x, typeof(K));
                 K Y = (K)Convert.ChangeType(y, typeof(K));
                 if (Comparer.Equals(value, DefaultValue))
-                    tiles.TryRemove((X,Y), out _);
+                    RemoveStored(X, Y);
                 else
-                    tiles[(X,Y)] = new Cell(value);
+                    Store(X, Y, new Cell(value));
             }
+        }
+
+        private bool TryGetStored(K x, K y, out Cell cell)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey2DByte
+                {
+                    x = unchecked((byte)ToCoordinate(x)),
+                    y = unchecked((byte)ToCoordinate(y))
+                };
+                return byteTiles.TryGetValue(key.value, out cell);
+            }
+            if (shortTiles != null)
+            {
+                var key = new ChunkKey2DShort
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y))
+                };
+                return shortTiles.TryGetValue(key.value, out cell);
+            }
+            return wideTiles!.TryGetValue((x, y), out cell);
+        }
+
+        private void Store(K x, K y, Cell cell)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey2DByte
+                {
+                    x = unchecked((byte)ToCoordinate(x)),
+                    y = unchecked((byte)ToCoordinate(y))
+                };
+                byteTiles[key.value] = cell;
+            }
+            else if (shortTiles != null)
+            {
+                var key = new ChunkKey2DShort
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y))
+                };
+                shortTiles[key.value] = cell;
+            }
+            else wideTiles![(x, y)] = cell;
+        }
+
+        private bool RemoveStored(K x, K y)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey2DByte
+                {
+                    x = unchecked((byte)ToCoordinate(x)),
+                    y = unchecked((byte)ToCoordinate(y))
+                };
+                return byteTiles.TryRemove(key.value, out _);
+            }
+            if (shortTiles != null)
+            {
+                var key = new ChunkKey2DShort
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y))
+                };
+                return shortTiles.TryRemove(key.value, out _);
+            }
+            return wideTiles!.TryRemove((x, y), out _);
+        }
+
+        private static int ToCoordinate(K key) => (int)Convert.ChangeType(key, typeof(int));
+
+        private static K FromByte(byte coordinate)
+        {
+            object value = typeof(K) == typeof(sbyte) ? (object)unchecked((sbyte)coordinate) : coordinate;
+            return (K)Convert.ChangeType(value, typeof(K));
+        }
+
+        private static K FromShort(short coordinate)
+        {
+            object value;
+            if (typeof(K) == typeof(ushort)) value = unchecked((ushort)coordinate);
+            else if (typeof(K) == typeof(char)) value = unchecked((char)(ushort)coordinate);
+            else value = coordinate;
+            return (K)Convert.ChangeType(value, typeof(K));
         }
 
         /// <summary>Enumerates only explicitly stored cells.</summary>
@@ -68,12 +170,26 @@ namespace PiDev.VoxelCore
         public IEnumerable<(int x, int y, T value)> Enumerate(bool includeDefault = false)
         {
             // NOTE: includeDefault is intentionally ignored for sparse chunks (performance).
-            foreach (var kv in tiles)
+            if (byteTiles != null)
             {
-                var k = kv.Key;
-                int x = (int)Convert.ChangeType(k.Item1, typeof(int));
-                int y = (int)Convert.ChangeType(k.Item2, typeof(int));
-                yield return (x, y, kv.Value.value);
+                foreach (var kv in byteTiles)
+                {
+                    var key = new ChunkKey2DByte { value = kv.Key };
+                    yield return (ToCoordinate(FromByte(key.x)), ToCoordinate(FromByte(key.y)), kv.Value.value);
+                }
+            }
+            else if (shortTiles != null)
+            {
+                foreach (var kv in shortTiles)
+                {
+                    var key = new ChunkKey2DShort { value = kv.Key };
+                    yield return (ToCoordinate(FromShort(key.x)), ToCoordinate(FromShort(key.y)), kv.Value.value);
+                }
+            }
+            else
+            {
+                foreach (var kv in wideTiles!)
+                    yield return (ToCoordinate(kv.Key.Item1), ToCoordinate(kv.Key.Item2), kv.Value.value);
             }
         }
 
@@ -101,14 +217,9 @@ namespace PiDev.VoxelCore
             if (size <= 0 || size < Size) throw new ArgumentOutOfRangeException(nameof(size));
             var denseChunk = new DenseChunk2D<K, T>(size, DefaultValue, Comparer, Serializer);
             denseChunk.userdata = userdata;
-            foreach (var kvp in tiles)
-            {
-                var k = kvp.Key;
-                int X = (int)Convert.ChangeType(k.Item1, typeof(int));
-                int Y = (int)Convert.ChangeType(k.Item2, typeof(int));
-                if ((uint)X >= (uint)size || (uint)Y >= (uint)size) continue;
-                denseChunk[X,Y] = kvp.Value.value;
-            }
+            foreach (var cell in Enumerate())
+                if ((uint)cell.x < (uint)size && (uint)cell.y < (uint)size)
+                    denseChunk[cell.x, cell.y] = cell.value;
             return denseChunk;
         }
 
@@ -123,21 +234,19 @@ namespace PiDev.VoxelCore
             int total = checked(Size * Size);
             var frequency = new ValueCounter<T>(Comparer);
             int storedInBounds = 0;
-            foreach (var kvp in tiles)
+            foreach (var cell in Enumerate())
             {
-                int x = (int)Convert.ChangeType(kvp.Key.Item1, typeof(int));
-                int y = (int)Convert.ChangeType(kvp.Key.Item2, typeof(int));
-                if ((uint)x >= (uint)Size || (uint)y >= (uint)Size) continue;
+                if ((uint)cell.x >= (uint)Size || (uint)cell.y >= (uint)Size) continue;
                 storedInBounds++;
-                frequency.Add(kvp.Value.value);
+                frequency.Add(cell.value);
             }
             frequency.Add(DefaultValue, total - storedInBounds);
 
             T targetDefault = hasDefaultValue ? defaultValue : frequency.MostCommon(DefaultValue);
             int targetCount = frequency.Count(targetDefault);
-            if (storedInBounds != tiles.Count) return this;
+            if (storedInBounds != StoredCount) return this;
             if (targetCount == total && (hasDefaultValue || Comparer.Equals(targetDefault, DefaultValue))) return null;
-            if (total - targetCount >= tiles.Count) return this;
+            if (total - targetCount >= StoredCount) return this;
 
             var replacement = new SparseChunk2D<K, T>(Size, targetDefault, Comparer, Serializer);
             replacement.userdata = userdata;
@@ -156,7 +265,7 @@ namespace PiDev.VoxelCore
         {
             K kx = (K)Convert.ChangeType(x, typeof(K));
             K ky = (K)Convert.ChangeType(y, typeof(K));
-            if (tiles.TryGetValue((kx, ky), out Cell cell))
+            if (TryGetStored(kx, ky, out Cell cell))
             {
                 value = cell.value;
                 return true;
@@ -171,8 +280,8 @@ namespace PiDev.VoxelCore
         {
             K kx = (K)Convert.ChangeType(x, typeof(K));
             K ky = (K)Convert.ChangeType(y, typeof(K));
-            if (Comparer.Equals(value, DefaultValue)) return tiles.TryRemove((kx, ky), out _);
-            tiles[(kx, ky)] = new Cell(value);
+            if (Comparer.Equals(value, DefaultValue)) return RemoveStored(kx, ky);
+            Store(kx, ky, new Cell(value));
             return true;
         }
 

@@ -41,6 +41,8 @@ namespace PiDev.VoxelCore
     {
         /// <summary>Side length of the square chunk.</summary>
         int Size { get; }
+        /// <summary>Whether the chunk has no allocated or stored cell data.</summary>
+        bool IsEmpty();
         /// <summary>Value used for cells without stored data.</summary>
         TData DefaultValue { get; set; }
         /// <summary>Queries a local cell and reports whether its value is available in storage.</summary>
@@ -64,6 +66,8 @@ namespace PiDev.VoxelCore
     {
         /// <summary>Side length of the cubic chunk.</summary>
         int Size { get; }
+        /// <summary>Whether the chunk has no allocated or stored cell data.</summary>
+        bool IsEmpty();
         /// <summary>Value used for cells without stored data.</summary>
         T DefaultValue { get; set; }
         /// <summary>Queries a local cell and reports whether its value is available in storage.</summary>
@@ -89,6 +93,8 @@ namespace PiDev.VoxelCore
         GenericSerializer<IChunk2D<T>>? Serializer { get; set; }
         /// <summary>Side length of the square chunk.</summary>
         int Size { get; }
+        /// <summary>Whether the chunk has no allocated or stored cell data.</summary>
+        bool IsEmpty();
         /// <summary>Value used for cells without stored data.</summary>
         T DefaultValue { get; set; }
         /// <summary>Queries a local cell and reports whether its value is available in storage.</summary>
@@ -120,6 +126,8 @@ namespace PiDev.VoxelCore
         GenericSerializer<IChunk3D<T>>? Serializer { get; set; }
         /// <summary>Side length of the cubic chunk.</summary>
         int Size { get; }
+        /// <summary>Whether the chunk has no allocated or stored cell data.</summary>
+        bool IsEmpty();
         /// <summary>Value used for cells without stored data.</summary>
         T DefaultValue { get; set; }
         /// <summary>Queries a local cell and reports whether its value is available in storage.</summary>

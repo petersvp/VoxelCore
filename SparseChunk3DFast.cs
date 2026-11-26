@@ -23,6 +23,7 @@ namespace PiDev.VoxelCore
 
         /// <summary>Side length of this cubic chunk.</summary>
         public int Size { get; set; }
+        public bool IsEmpty() => tiles == null || tiles.IsEmpty;
         
         /// <summary>Creates an initially empty sparse chunk.</summary>
         public SparseChunk3DFast(int size, T defaultValue)

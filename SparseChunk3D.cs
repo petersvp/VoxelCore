@@ -19,7 +19,9 @@ namespace PiDev.VoxelCore
             public Cell(T value) { this.value = value; }
         }
 
-        private readonly ConcurrentDictionary<(K, K, K), Cell> tiles = new();
+        private readonly ConcurrentDictionary<int, Cell>? byteTiles = null;
+        private readonly ConcurrentDictionary<long, Cell>? shortTiles = null;
+        private readonly ConcurrentDictionary<(K, K, K), Cell>? wideTiles = null;
         /// <summary>Comparer used for default values and frequency counting.</summary>
         public IEqualityComparer<T> Comparer { get; }
         /// <summary>Optional whole-chunk serializer.</summary>
@@ -33,6 +35,15 @@ namespace PiDev.VoxelCore
 
         /// <summary>Side length of this cubic chunk.</summary>
         public int Size { get; set; }
+        public bool IsEmpty() =>
+            (byteTiles == null || byteTiles.IsEmpty) &&
+            (shortTiles == null || shortTiles.IsEmpty) &&
+            (wideTiles == null || wideTiles.IsEmpty);
+
+        private int StoredCount =>
+            byteTiles != null ? byteTiles.Count :
+            shortTiles != null ? shortTiles.Count :
+            wideTiles?.Count ?? 0;
         
         /// <summary>Creates an initially empty sparse chunk.</summary>
         public SparseChunk3D(int size, T defaultValue,
@@ -42,6 +53,11 @@ namespace PiDev.VoxelCore
             DefaultValue = defaultValue;
             Comparer = comparer ?? EqualityComparer<T>.Default;
             Serializer = serializer;
+            int keySize;
+            unsafe { keySize = sizeof(K); }
+            if (keySize == 1) byteTiles = new ConcurrentDictionary<int, Cell>();
+            else if (keySize == 2) shortTiles = new ConcurrentDictionary<long, Cell>();
+            else wideTiles = new ConcurrentDictionary<(K, K, K), Cell>();
         }
 
         /// <summary>Reads a local cell, or stores/removes it when assigned a non-default/default value.</summary>
@@ -50,13 +66,13 @@ namespace PiDev.VoxelCore
         {
             get
             {
-                return tiles.TryGetValue((ToKey(x), ToKey(y), ToKey(z)), out Cell cell) ? cell.value : DefaultValue;
+                return TryGetStored(ToKey(x), ToKey(y), ToKey(z), out Cell cell) ? cell.value : DefaultValue;
             }
             set
             {
-                var key = (ToKey(x), ToKey(y), ToKey(z));
-                if (Comparer.Equals(value, DefaultValue)) tiles.TryRemove(key, out _);
-                else tiles[key] = new Cell(value);
+                K X = ToKey(x), Y = ToKey(y), Z = ToKey(z);
+                if (Comparer.Equals(value, DefaultValue)) RemoveStored(X, Y, Z);
+                else Store(X, Y, Z, new Cell(value));
             }
         }
 
@@ -64,10 +80,100 @@ namespace PiDev.VoxelCore
 
         private static int ToCoordinate(K key) => (int)Convert.ChangeType(key, typeof(int));
 
+        private bool TryGetStored(K x, K y, K z, out Cell cell)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey4
+                {
+                    x = unchecked((sbyte)ToCoordinate(x)),
+                    y = unchecked((sbyte)ToCoordinate(y)),
+                    z = unchecked((sbyte)ToCoordinate(z))
+                };
+                return byteTiles.TryGetValue(key.value, out cell);
+            }
+            if (shortTiles != null)
+            {
+                var key = new ChunkKey8
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y)),
+                    z = unchecked((short)ToCoordinate(z))
+                };
+                return shortTiles.TryGetValue(key.value, out cell);
+            }
+            return wideTiles!.TryGetValue((x, y, z), out cell);
+        }
+
+        private void Store(K x, K y, K z, Cell cell)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey4
+                {
+                    x = unchecked((sbyte)ToCoordinate(x)),
+                    y = unchecked((sbyte)ToCoordinate(y)),
+                    z = unchecked((sbyte)ToCoordinate(z))
+                };
+                byteTiles[key.value] = cell;
+            }
+            else if (shortTiles != null)
+            {
+                var key = new ChunkKey8
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y)),
+                    z = unchecked((short)ToCoordinate(z))
+                };
+                shortTiles[key.value] = cell;
+            }
+            else wideTiles![(x, y, z)] = cell;
+        }
+
+        private bool RemoveStored(K x, K y, K z)
+        {
+            if (byteTiles != null)
+            {
+                var key = new ChunkKey4
+                {
+                    x = unchecked((sbyte)ToCoordinate(x)),
+                    y = unchecked((sbyte)ToCoordinate(y)),
+                    z = unchecked((sbyte)ToCoordinate(z))
+                };
+                return byteTiles.TryRemove(key.value, out _);
+            }
+            if (shortTiles != null)
+            {
+                var key = new ChunkKey8
+                {
+                    x = unchecked((short)ToCoordinate(x)),
+                    y = unchecked((short)ToCoordinate(y)),
+                    z = unchecked((short)ToCoordinate(z))
+                };
+                return shortTiles.TryRemove(key.value, out _);
+            }
+            return wideTiles!.TryRemove((x, y, z), out _);
+        }
+
+        private static K FromByte(sbyte coordinate)
+        {
+            object value = typeof(K) == typeof(byte) ? (object)unchecked((byte)coordinate) : coordinate;
+            return (K)Convert.ChangeType(value, typeof(K));
+        }
+
+        private static K FromShort(short coordinate)
+        {
+            object value;
+            if (typeof(K) == typeof(ushort)) value = unchecked((ushort)coordinate);
+            else if (typeof(K) == typeof(char)) value = unchecked((char)(ushort)coordinate);
+            else value = coordinate;
+            return (K)Convert.ChangeType(value, typeof(K));
+        }
+
         /// <summary>Looks up an explicitly stored cell at any representable coordinate.</summary>
         public bool TryGet(int x, int y, int z, out T value)
         {
-            if (tiles.TryGetValue((ToKey(x), ToKey(y), ToKey(z)), out Cell cell))
+            if (TryGetStored(ToKey(x), ToKey(y), ToKey(z), out Cell cell))
             {
                 value = cell.value;
                 return true;
@@ -80,9 +186,9 @@ namespace PiDev.VoxelCore
         /// <returns>True for a stored value or when an entry was removed.</returns>
         public bool TrySet(int x, int y, int z, T value)
         {
-            var key = (ToKey(x), ToKey(y), ToKey(z));
-            if (Comparer.Equals(value, DefaultValue)) return tiles.TryRemove(key, out _);
-            tiles[key] = new Cell(value);
+            K X = ToKey(x), Y = ToKey(y), Z = ToKey(z);
+            if (Comparer.Equals(value, DefaultValue)) return RemoveStored(X, Y, Z);
+            Store(X, Y, Z, new Cell(value));
             return true;
         }
 
@@ -98,8 +204,30 @@ namespace PiDev.VoxelCore
                             yield return (x, y, z, this[x, y, z]);
                 yield break;
             }
-            foreach (var kvp in tiles)
-                yield return (ToCoordinate(kvp.Key.Item1), ToCoordinate(kvp.Key.Item2), ToCoordinate(kvp.Key.Item3), kvp.Value.value);
+            if (byteTiles != null)
+            {
+                foreach (var kvp in byteTiles)
+                {
+                    var key = new ChunkKey4 { value = kvp.Key };
+                    yield return (ToCoordinate(FromByte(key.x)), ToCoordinate(FromByte(key.y)),
+                        ToCoordinate(FromByte(key.z)), kvp.Value.value);
+                }
+            }
+            else if (shortTiles != null)
+            {
+                foreach (var kvp in shortTiles)
+                {
+                    var key = new ChunkKey8 { value = kvp.Key };
+                    yield return (ToCoordinate(FromShort(key.x)), ToCoordinate(FromShort(key.y)),
+                        ToCoordinate(FromShort(key.z)), kvp.Value.value);
+                }
+            }
+            else
+            {
+                foreach (var kvp in wideTiles!)
+                    yield return (ToCoordinate(kvp.Key.Item1), ToCoordinate(kvp.Key.Item2),
+                        ToCoordinate(kvp.Key.Item3), kvp.Value.value);
+            }
         }
 
         /// <summary>Yields this chunk's stored local cells, filtering in the inner iterator only when exact is true.</summary>
@@ -125,21 +253,18 @@ namespace PiDev.VoxelCore
             int total = checked(Size * Size * Size);
             var frequency = new ValueCounter<T>(Comparer);
             int storedInBounds = 0;
-            foreach (var entry in tiles)
+            foreach (var cell in Enumerate())
             {
-                int x = ToCoordinate(entry.Key.Item1);
-                int y = ToCoordinate(entry.Key.Item2);
-                int z = ToCoordinate(entry.Key.Item3);
-                if ((uint)x >= (uint)Size || (uint)y >= (uint)Size || (uint)z >= (uint)Size) continue;
+                if ((uint)cell.x >= (uint)Size || (uint)cell.y >= (uint)Size || (uint)cell.z >= (uint)Size) continue;
                 storedInBounds++;
-                frequency.Add(entry.Value.value);
+                frequency.Add(cell.value);
             }
             frequency.Add(DefaultValue, total - storedInBounds);
             T targetDefault = hasDefaultValue ? defaultValue : frequency.MostCommon(DefaultValue);
             int targetCount = frequency.Count(targetDefault);
-            if (storedInBounds != tiles.Count) return this;
+            if (storedInBounds != StoredCount) return this;
             if (targetCount == total && (hasDefaultValue || Comparer.Equals(targetDefault, DefaultValue))) return null;
-            if (total - targetCount >= tiles.Count) return this;
+            if (total - targetCount >= StoredCount) return this;
 
             var replacement = new SparseChunk3D<K, T>(Size, targetDefault, Comparer, Serializer);
             replacement.userdata = userdata;
@@ -165,12 +290,9 @@ namespace PiDev.VoxelCore
             if (size < Size) throw new ArgumentOutOfRangeException(nameof(size));
             var denseChunk = new DenseChunk3D<K, T>(size, DefaultValue, Comparer, Serializer);
             denseChunk.userdata = userdata;
-            foreach (var kvp in tiles)
-            {
-                int x = ToCoordinate(kvp.Key.Item1), y = ToCoordinate(kvp.Key.Item2), z = ToCoordinate(kvp.Key.Item3);
-                if ((uint)x < (uint)size && (uint)y < (uint)size && (uint)z < (uint)size)
-                    denseChunk[x, y, z] = kvp.Value.value;
-            }
+            foreach (var cell in Enumerate())
+                if ((uint)cell.x < (uint)size && (uint)cell.y < (uint)size && (uint)cell.z < (uint)size)
+                    denseChunk[cell.x, cell.y, cell.z] = cell.value;
             return denseChunk;
         }
 

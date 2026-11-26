@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -75,5 +76,46 @@ namespace PiDev.VoxelCore
             if (value > max) return max;
             return value;
         }
+    }
+
+
+    // Packing data, especially with compute shaders in mind + fast indexers.
+    // The upper short stays zero; chunk coordinates wrap to signed 16-bit values.
+    [StructLayout(LayoutKind.Explicit)]
+    public struct ChunkKey8
+    {
+        [FieldOffset(0)] public long value;
+        [FieldOffset(0)] public short x;
+        [FieldOffset(2)] public short y;
+        [FieldOffset(4)] public short z;
+        [FieldOffset(6)] public short padding;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 4)]
+    public struct ChunkKey4
+    {
+        [FieldOffset(0)] public int value;
+        [FieldOffset(0)] public sbyte x;
+        [FieldOffset(1)] public sbyte y;
+        [FieldOffset(2)] public sbyte z;
+        [FieldOffset(3)] public byte padding;
+    }
+
+    /// <summary>Packs two byte-sized coordinate bit patterns into a 16-bit key.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 2)]
+    public struct ChunkKey2DByte
+    {
+        [FieldOffset(0)] public short value;
+        [FieldOffset(0)] public byte x;
+        [FieldOffset(1)] public byte y;
+    }
+
+    /// <summary>Packs two signed 16-bit coordinates into a 32-bit key.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 4)]
+    public struct ChunkKey2DShort
+    {
+        [FieldOffset(0)] public int value;
+        [FieldOffset(0)] public short x;
+        [FieldOffset(2)] public short y;
     }
 }

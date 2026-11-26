@@ -25,6 +25,7 @@ namespace PiDev.VoxelCore
 
         /// <summary>Side length of this cubic chunk.</summary>
         public int Size => size;
+        public bool IsEmpty() => tiles == null;
 
         /// <summary>Creates a chunk whose buffer is initially unallocated.</summary>
         public DenseChunk3D(int size = 16, T defaultValue = default,

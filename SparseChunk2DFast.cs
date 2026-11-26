@@ -25,6 +25,7 @@ namespace PiDev.VoxelCore
 
         /// <summary>Side length of this square chunk.</summary>
         public int Size { get; set; }
+        public bool IsEmpty() => tiles == null || tiles.IsEmpty;
 
         /// <summary>Creates an initially empty sparse chunk.</summary>
         public SparseChunk2DFast(int size = 16, T defaultValue = default)

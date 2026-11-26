@@ -21,10 +21,10 @@ namespace PiDev.VoxelCore
     {
         /// <summary>Records whether a default value was supplied to the constructor.</summary>
         public bool usePreferredDefaultValue;
-        /// <summary>Value returned outside bounds and passed to chunk optimization.</summary>
+        /// <summary>Value returned for missing chunks or outside bounds, and passed to chunk optimization.</summary>
         public T defaultValue;
 
-        private readonly ConcurrentDictionary<(int, int), IChunk2DFast<T>> chunks = new();
+        public readonly ConcurrentDictionary<(int, int), IChunk2DFast<T>> chunks = new();
 
         /// <summary>Creates a chunk for the supplied inclusive world-space range.</summary>
         /// <remarks>Concurrent first access can call the factory more than once for the same coordinate; only one result is stored.</remarks>
@@ -38,6 +38,21 @@ namespace PiDev.VoxelCore
         public IEnumerable<KeyValuePair<(int x, int y), IChunk2DFast<T>>> EnumerateChunks()
         {
             foreach (var kv in chunks) yield return kv;
+        }
+
+        /// <summary>Enumerates loaded chunks whose nominal bounds intersect the inclusive world-space range.</summary>
+        public IEnumerable<(int x, int y, IChunk2DFast<T> chunk)> GetChunksForRange(Range2D range)
+        {
+            if (range.minX > range.maxX || range.minY > range.maxY) yield break;
+            var min = GetChunkCoords(range.minX, range.minY);
+            var max = GetChunkCoords(range.maxX, range.maxY);
+            foreach (var entry in chunks)
+            {
+                var key = entry.Key;
+                if (key.Item1 < min.chunkX || key.Item1 > max.chunkX ||
+                    key.Item2 < min.chunkY || key.Item2 > max.chunkY) continue;
+                yield return (key.Item1, key.Item2, entry.Value);
+            }
         }
 
         /// <summary>Yields independent world-coordinate sequences from loaded chunks intersecting the inclusive range.</summary>
@@ -78,7 +93,7 @@ namespace PiDev.VoxelCore
         /// <summary>Optional inclusive bounds for tile reads and writes; null disables bounds checking.</summary>
         public Range2D? worldBounds;
 
-        /// <summary>Creates a world that produces chunks on first access.</summary>
+        /// <summary>Creates a world that produces chunks when needed for writes or explicitly ensured.</summary>
         /// <param name="factory">Receives the new chunk's inclusive world-space range.</param>
         /// <param name="chunkSize">Side length used for coordinate mapping.</param>
         /// <param name="defaultValue">Optional world default; when omitted, default(T) is used. The stored world default is passed to chunk optimization.</param>
@@ -94,17 +109,18 @@ namespace PiDev.VoxelCore
             else usePreferredDefaultValue = false;
         }
 
-        private IChunk2DFast<T> GetChunk(int chunkX, int chunkY)
+        /// <summary>Returns an existing chunk by chunk coordinates, or null.</summary>
+        public IChunk2DFast<T>? GetChunk(int chunkX, int chunkY) =>
+            chunks.TryGetValue((chunkX, chunkY), out var chunk) ? chunk : null;
+
+        /// <summary>Gets or creates a chunk by chunk coordinates.</summary>
+        public IChunk2DFast<T> EnsureChunk(int chunkX, int chunkY)
         {
-            return chunks.GetOrAdd((chunkX, chunkY), key => chunkFactory(new Range2D(
-                key.Item1 * chunkSize, (key.Item1 + 1) * chunkSize - 1,
-                key.Item2 * chunkSize, (key.Item2 + 1) * chunkSize - 1)));
-        }
-        /// <summary>Gets or creates the chunk containing a world-space point.</summary>
-        public IChunk2DFast<T> GetChunkAt(int worldX, int worldY)
-        {
-            (int chunkX, int chunkY, _, _) = GetChunkCoords(worldX, worldY);
-            return GetChunk(chunkX, chunkY);
+            var key = (chunkX, chunkY);
+            if (chunks.TryGetValue(key, out var chunk)) return chunk;
+            return chunks.GetOrAdd(key, coordinate => chunkFactory(new Range2D(
+                coordinate.Item1 * chunkSize, (coordinate.Item1 + 1) * chunkSize - 1,
+                coordinate.Item2 * chunkSize, (coordinate.Item2 + 1) * chunkSize - 1)));
         }
 
         private (int chunkX, int chunkY, int localX, int localY) GetChunkCoords(int worldX, int worldY)
@@ -119,19 +135,20 @@ namespace PiDev.VoxelCore
             return (chunkX, chunkY, localX, localY);
         }
 
-        /// <summary>Reads or writes a world-space cell, creating its chunk when needed.</summary>
+        /// <summary>Reads or writes a world-space cell. A write creates its chunk if needed.</summary>
         public T this[int worldX, int worldY]
         {
             get => GetTile(worldX, worldY);
             set => SetTile(worldX, worldY, value);
         }
 
-        /// <summary>Reads a cell, creating its chunk unless the point is outside enabled bounds.</summary>
+        /// <summary>Reads a cell, returning the world default for missing chunks or out-of-bounds points.</summary>
         public T GetTile(int worldX, int worldY)
         {
             if (worldBounds is Range2D bounds && !bounds.Contains((worldX, worldY))) return defaultValue;
             (int chunkX, int chunkY, int localX, int localY) = GetChunkCoords(worldX, worldY);
-            return GetChunk(chunkX, chunkY)[localX, localY];
+            var chunk = GetChunk(chunkX, chunkY);
+            return chunk == null ? defaultValue : chunk[localX, localY];
         }
 
         /// <summary>Writes a cell, creating its chunk unless the point is outside enabled bounds.</summary>
@@ -139,7 +156,7 @@ namespace PiDev.VoxelCore
         {
             if (worldBounds is Range2D bounds && !bounds.Contains((worldX, worldY))) return;
             (int chunkX, int chunkY, int localX, int localY) = GetChunkCoords(worldX, worldY);
-            GetChunk(chunkX, chunkY)[localX, localY] = value;
+            EnsureChunk(chunkX, chunkY)[localX, localY] = value;
         }
 
         /// <summary>Reads only an existing in-bounds chunk; returns false and the supplied fallback otherwise.</summary>
@@ -147,7 +164,8 @@ namespace PiDev.VoxelCore
         {
             if (worldBounds is Range2D bounds && !bounds.Contains((worldX, worldY))) { value = defaultValue; return false; }
             (int chunkX, int chunkY, int localX, int localY) = GetChunkCoords(worldX, worldY);
-            if (!chunks.TryGetValue((chunkX, chunkY), out var chunk))
+            var chunk = GetChunk(chunkX, chunkY);
+            if (chunk == null)
             {
                 value = defaultValue;
                 return false;
